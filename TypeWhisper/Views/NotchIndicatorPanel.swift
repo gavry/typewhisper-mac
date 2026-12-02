@@ -235,6 +235,16 @@ class NotchIndicatorPanel: NSPanel {
             }
             .store(in: &cancellables)
 
+        // A label from another app keeps the idle indicator up (PUT /v1/indicator/label).
+        IndicatorExternalLabelStore.shared.$label
+            .map { $0 != nil }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateVisibility(vm: vm, recorder: recorder)
+            }
+            .store(in: &cancellables)
+
         vm.$indicatorVisibleInScreenCaptures
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -289,7 +299,8 @@ class NotchIndicatorPanel: NSPanel {
             dictationState: vm.state,
             recorderState: recorder.indicatorState,
             previewActive: IndicatorPreviewSession.shared.isActive,
-            isErrorFeedback: vm.actionFeedbackIsError && vm.actionFeedbackMessage != nil
+            isErrorFeedback: vm.actionFeedbackIsError && vm.actionFeedbackMessage != nil,
+            hasExternalLabel: IndicatorExternalLabelStore.shared.label != nil
         )
         let normallyVisible = IndicatorPresentationState.shouldShow(
             visibility: vm.notchIndicatorVisibility,

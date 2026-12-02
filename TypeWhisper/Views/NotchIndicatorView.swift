@@ -9,6 +9,7 @@ struct NotchIndicatorView: View {
     @ObservedObject private var viewModel = DictationViewModel.shared
     @ObservedObject private var recorder = AudioRecorderViewModel.shared
     @ObservedObject private var preview = IndicatorPreviewSession.shared
+    @ObservedObject private var externalLabels = IndicatorExternalLabelStore.shared
     private let geometry: NotchGeometry
     private let countdownModel: CalendarMeetingCountdownModel
 
@@ -24,7 +25,12 @@ struct NotchIndicatorView: View {
     // it reads about twenty published properties. It is built once per update here.
     var body: some View {
         NotchIndicatorPresentationView(
-            presentation: IndicatorPresentationData.make(dictation: viewModel, recorder: recorder, preview: preview),
+            presentation: IndicatorPresentationData.make(
+                dictation: viewModel,
+                recorder: recorder,
+                preview: preview,
+                externalLabels: externalLabels
+            ),
             geometry: geometry,
             countdownModel: countdownModel
         )
@@ -78,7 +84,16 @@ private struct NotchIndicatorPresentationView: View {
                 rightContent: viewModel.notchIndicatorRightContent.shown(isRecorder: presentation.isRecorder),
                 recordingDuration: presentation.recordingDuration,
                 activeRuleName: presentation.activeRuleName,
-                modelTitle: IndicatorModelMenu.contentTitle(modelName: modelMenu.modelName)
+                modelTitle: IndicatorModelMenu.contentTitle(modelName: modelMenu.modelName),
+                externalLabelText: presentation.recordingExternalLabelText
+            )
+        }
+
+        if let idleExternalLabel = presentation.idleExternalLabel {
+            return NotchIndicatorLayout.externalLabelClosedWidth(
+                hasNotch: geometry.hasNotch,
+                notchWidth: geometry.notchWidth,
+                label: idleExternalLabel
             )
         }
 
@@ -312,10 +327,13 @@ private struct NotchIndicatorPresentationView: View {
         }
         switch presentation.state {
         case .idle, .promptSelection, .promptProcessing:
-            return String(localized: "Idle")
+            return presentation.idleExternalLabel?.accessibilityText ?? String(localized: "Idle")
         case .recording:
             if let warning = presentation.warningMessage {
                 return warning
+            }
+            if let labelText = presentation.recordingExternalLabelText {
+                return "\(presentation.recordingStatusLabel), \(labelText)"
             }
             return presentation.recordingStatusLabel
         case .processing:
@@ -461,14 +479,27 @@ private struct NotchIndicatorPresentationView: View {
     @ViewBuilder
     private var statusBar: some View {
         HStack(spacing: 0) {
-            HStack(spacing: leftStatusSpacing) {
-                IndicatorLeftStatus(
-                    presentation: presentation,
-                    sizing: sizing,
-                    dotPulse: dotPulse,
-                    hasActionFeedback: hasActionFeedback
-                )
-                leftContent
+            Group {
+                if let idleExternalLabel = presentation.idleExternalLabel {
+                    IndicatorExternalLabelChip(text: idleExternalLabel.text, sizing: sizing)
+                } else {
+                    // Without a label the outer stack holds one view, so the
+                    // regular layout stays exactly as it was.
+                    HStack(spacing: NotchIndicatorLayout.leftContentSpacing) {
+                        HStack(spacing: leftStatusSpacing) {
+                            IndicatorLeftStatus(
+                                presentation: presentation,
+                                sizing: sizing,
+                                dotPulse: dotPulse,
+                                hasActionFeedback: hasActionFeedback
+                            )
+                            leftContent
+                        }
+                        if let labelText = presentation.recordingExternalLabelText {
+                            IndicatorExternalLabelChip(text: labelText, sizing: sizing)
+                        }
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(.leading, NotchIndicatorLayout.leadingInset)
@@ -517,6 +548,8 @@ private struct NotchIndicatorPresentationView: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(.white)
+        } else if let detail = presentation.idleExternalLabel?.detail {
+            IndicatorExternalLabelDetail(text: detail, sizing: sizing)
         }
     }
 }

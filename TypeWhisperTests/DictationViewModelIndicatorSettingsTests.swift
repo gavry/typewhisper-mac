@@ -2847,3 +2847,297 @@ final class IndicatorCoordinatorRefreshTests: XCTestCase {
         XCTAssertFalse(coordinator.hasPendingActiveScreenRefresh)
     }
 }
+
+// MARK: - External label (PUT /v1/indicator/label)
+
+/// An expiry the store scheduled, fired by hand in the tests.
+private final class ScheduledLabelExpiry: @unchecked Sendable {
+    let delay: TimeInterval
+    let action: @MainActor @Sendable () -> Void
+    var isCancelled = false
+
+    init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
+        self.delay = delay
+        self.action = action
+    }
+}
+
+@MainActor
+final class IndicatorExternalLabelTests: XCTestCase {
+    private var expiries: [ScheduledLabelExpiry] = []
+    private var currentDate = Date(timeIntervalSince1970: 1_000_000)
+
+    override func setUp() async throws {
+        expiries = []
+        currentDate = Date(timeIntervalSince1970: 1_000_000)
+    }
+
+    private func makeStore() -> IndicatorExternalLabelStore {
+        IndicatorExternalLabelStore(
+            now: { [unowned self] in self.currentDate },
+            schedule: { [unowned self] delay, action in
+                let expiry = ScheduledLabelExpiry(delay: delay, action: action)
+                self.expiries.append(expiry)
+                return AnyCancellable { expiry.isCancelled = true }
+            }
+        )
+    }
+
+    private func request(
+        _ text: String?,
+        detail: String? = nil,
+        clientID: String? = nil,
+        ttl: TimeInterval? = nil
+    ) throws -> IndicatorExternalLabel.Request {
+        try IndicatorExternalLabel.request(text: text, detail: detail, clientID: clientID, lifetime: ttl).get()
+    }
+
+    private func presentation(
+        state: DictationViewModel.State,
+        isInputReady: Bool = true,
+        label: IndicatorExternalLabel?
+    ) -> IndicatorPresentationData {
+        IndicatorPresentationData(
+            source: .dictation,
+            state: state,
+            recordingDuration: 0,
+            levelMeter: IndicatorLevelMeter(),
+            partialText: "",
+            activeRuleName: nil,
+            activeAppIcon: nil,
+            isRecordingInputReady: isInputReady,
+            isModelLoading: false,
+            warningMessage: nil,
+            processingPhase: nil,
+            actionFeedbackMessage: nil,
+            actionFeedbackIcon: nil,
+            actionFeedbackIsError: false,
+            actionFeedbackActionTitle: nil,
+            actionFeedbackRemainingFraction: nil,
+            actionFeedbackIsPaused: false,
+            externalStreamingDisplayCount: 0,
+            externalLabel: label
+        )
+    }
+
+    // MARK: Request
+
+    func testRequestFoldsWhitespaceAndUsesTheDefaultLifetime() throws {
+        let parsed = try request("  Talk\n", detail: "your\tturn  ", clientID: " underspeech ")
+        XCTAssertEqual(parsed.label, IndicatorExternalLabel(text: "Talk", detail: "your turn"))
+        XCTAssertEqual(parsed.clientID, "underspeech")
+        XCTAssertEqual(parsed.lifetime, IndicatorExternalLabel.defaultLifetime)
+        XCTAssertNil(try request("Talk", detail: "   ").label.detail)
+    }
+
+    func testRequestRejectsInvalidInput() {
+        func error(_ text: String?, detail: String? = nil, clientID: String? = nil, ttl: TimeInterval? = nil)
+            -> IndicatorExternalLabel.RequestError? {
+            if case .failure(let error) = IndicatorExternalLabel.request(
+                text: text, detail: detail, clientID: clientID, lifetime: ttl
+            ) {
+                return error
+            }
+            return nil
+        }
+        XCTAssertEqual(error(nil), .missingText)
+        XCTAssertEqual(error(" \n "), .missingText)
+        XCTAssertEqual(error(String(repeating: "a", count: IndicatorExternalLabel.maxTextLength + 1)), .textTooLong)
+        XCTAssertNil(error(String(repeating: "a", count: IndicatorExternalLabel.maxTextLength)))
+        XCTAssertEqual(
+            error("Talk", detail: String(repeating: "b", count: IndicatorExternalLabel.maxDetailLength + 1)),
+            .detailTooLong
+        )
+        XCTAssertEqual(error("Talk", clientID: "  "), .invalidClientID)
+        XCTAssertEqual(error("Talk", ttl: 0), .invalidLifetime)
+        XCTAssertEqual(error("Talk", ttl: 3601), .invalidLifetime)
+        XCTAssertEqual(error("Talk", ttl: .infinity), .invalidLifetime)
+        XCTAssertEqual(error("Talk", ttl: .nan), .invalidLifetime)
+    }
+
+    // MARK: Store
+
+    func testLabelExpiresAfterItsLifetime() throws {
+        let store = makeStore()
+        store.show(try request("Talk", detail: "your turn", ttl: 12))
+
+        XCTAssertEqual(store.label, IndicatorExternalLabel(text: "Talk", detail: "your turn"))
+        XCTAssertEqual(expiries.map(\.delay), [12])
+        XCTAssertEqual(store.remainingLifetime, 12)
+
+        currentDate.addTimeInterval(5)
+        XCTAssertEqual(store.remainingLifetime, 7)
+
+        expiries[0].action()
+        XCTAssertNil(store.label)
+        XCTAssertNil(store.remainingLifetime)
+    }
+
+    func testRenewalExtendsTheLabelWithoutRedrawing() throws {
+        let store = makeStore()
+        var published: [IndicatorExternalLabel?] = []
+        let subscription = store.$label.dropFirst().sink { published.append($0) }
+        defer { subscription.cancel() }
+
+        store.show(try request("Talk", detail: "your turn"))
+        store.show(try request("Talk", detail: "your turn"))
+
+        XCTAssertEqual(published.count, 1)
+        XCTAssertEqual(expiries.count, 2)
+        XCTAssertTrue(expiries[0].isCancelled)
+        // An expiry that was already on its way when the renewal arrived does nothing.
+        expiries[0].action()
+        XCTAssertNotNil(store.label)
+
+        store.show(try request("Talk", detail: "listening"))
+        XCTAssertEqual(published.last??.detail, "listening")
+        XCTAssertEqual(published.count, 2)
+    }
+
+    func testClearOnlyRemovesTheNamedClientsLabel() throws {
+        let store = makeStore()
+        XCTAssertEqual(store.clear(), .notShown)
+
+        store.show(try request("Talk", clientID: "underspeech"))
+        XCTAssertEqual(store.clear(clientID: "other-app"), .ownedByAnotherClient)
+        XCTAssertNotNil(store.label)
+
+        XCTAssertEqual(store.clear(clientID: "underspeech"), .cleared)
+        XCTAssertNil(store.label)
+        XCTAssertTrue(expiries[0].isCancelled)
+
+        store.show(try request("Talk"))
+        XCTAssertEqual(store.clear(clientID: "any-app"), .cleared)
+    }
+
+    // MARK: Presentation
+
+    func testIdleIndicatorShowsTheLabelDuringActivityVisibility() {
+        let withLabel = IndicatorPresentationState.resolve(
+            dictationState: .idle,
+            recorderState: .idle,
+            hasExternalLabel: true
+        )
+        XCTAssertTrue(withLabel.showsExternalLabel)
+        XCTAssertTrue(IndicatorPresentationState.shouldShow(visibility: .duringActivity, presentation: withLabel))
+        XCTAssertTrue(IndicatorPresentationState.shouldShow(visibility: .always, presentation: withLabel))
+        XCTAssertFalse(IndicatorPresentationState.shouldShow(visibility: .never, presentation: withLabel))
+
+        let withoutLabel = IndicatorPresentationState.resolve(dictationState: .idle, recorderState: .idle)
+        XCTAssertFalse(IndicatorPresentationState.shouldShow(visibility: .duringActivity, presentation: withoutLabel))
+
+        // The preview of the Appearance settings stays a preview.
+        let preview = IndicatorPresentationState.resolve(
+            dictationState: .idle,
+            recorderState: .idle,
+            previewActive: true,
+            hasExternalLabel: true
+        )
+        XCTAssertEqual(preview.source, .preview)
+        XCTAssertFalse(preview.showsExternalLabel)
+    }
+
+    func testLabelShowsAloneWhileIdleAndAsAChipWhileRecording() {
+        let label = IndicatorExternalLabel(text: "Talk", detail: "your turn")
+
+        let idle = presentation(state: .idle, label: label)
+        XCTAssertEqual(idle.idleExternalLabel, label)
+        XCTAssertNil(idle.recordingExternalLabelText)
+
+        let recording = presentation(state: .recording, label: label)
+        XCTAssertNil(recording.idleExternalLabel)
+        XCTAssertEqual(recording.recordingExternalLabelText, "Talk")
+
+        let preparing = presentation(state: .recording, isInputReady: false, label: label)
+        XCTAssertNil(preparing.recordingExternalLabelText)
+
+        for state in [DictationViewModel.State.processing, .inserting, .error("x")] {
+            let busy = presentation(state: state, label: label)
+            XCTAssertNil(busy.idleExternalLabel)
+            XCTAssertNil(busy.recordingExternalLabelText)
+        }
+
+        XCTAssertNil(presentation(state: .idle, label: nil).idleExternalLabel)
+    }
+
+    // MARK: API
+
+    private func apiRequest(_ method: String, query: [String: String] = [:], json: String = "") -> HTTPRequest {
+        HTTPRequest(
+            method: method,
+            path: IndicatorLabelAPI.path,
+            queryParams: query,
+            headers: ["content-type": "application/json"],
+            body: Data(json.utf8)
+        )
+    }
+
+    private func json(_ response: HTTPResponse) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    }
+
+    func testAPIShowsRenewsAndClearsTheLabel() async throws {
+        let store = makeStore()
+        let api = IndicatorLabelAPI(store: { store })
+
+        let put = await api.handlePut(apiRequest(
+            "PUT",
+            json: #"{"text":"Talk","detail":"your turn","ttl":20,"client_id":"underspeech"}"#
+        ))
+        XCTAssertEqual(put.status, 200)
+        let shown = try json(put)
+        XCTAssertEqual(shown["status"] as? String, "shown")
+        XCTAssertEqual(shown["visible"] as? Bool, true)
+        XCTAssertEqual(shown["text"] as? String, "Talk")
+        XCTAssertEqual(shown["detail"] as? String, "your turn")
+        XCTAssertEqual(shown["client_id"] as? String, "underspeech")
+        XCTAssertEqual(shown["expires_in"] as? Double, 20)
+        XCTAssertEqual(store.label, IndicatorExternalLabel(text: "Talk", detail: "your turn"))
+
+        let get = try json(await api.handleGet())
+        XCTAssertEqual(get["visible"] as? Bool, true)
+
+        let foreignDelete = await api.handleDelete(apiRequest("DELETE", query: ["client_id": "other-app"]))
+        XCTAssertEqual(foreignDelete.status, 409)
+        XCTAssertNotNil(store.label)
+
+        let delete = await api.handleDelete(apiRequest("DELETE", query: ["client_id": "underspeech"]))
+        XCTAssertEqual(delete.status, 200)
+        XCTAssertEqual(try json(delete)["status"] as? String, "cleared")
+        XCTAssertNil(store.label)
+
+        let after = try json(await api.handleGet())
+        XCTAssertEqual(after["visible"] as? Bool, false)
+        XCTAssertNil(after["text"])
+
+        let again = await api.handleDelete(apiRequest("DELETE"))
+        XCTAssertEqual(try json(again)["status"] as? String, "not_shown")
+    }
+
+    func testAPIRejectsInvalidBodies() async throws {
+        let store = makeStore()
+        let api = IndicatorLabelAPI(store: { store })
+
+        for body in [
+            "not json",
+            #"{"detail":"your turn"}"#,
+            #"{"text":"This label is far too long to fit"}"#,
+            #"{"text":"Talk","ttl":0}"#,
+        ] {
+            let response = await api.handlePut(apiRequest("PUT", json: body))
+            XCTAssertEqual(response.status, 400, body)
+        }
+        XCTAssertNil(store.label)
+    }
+
+    func testRoutesAreRegisteredForLocalClientsOnly() async throws {
+        let router = APIRouter()
+        IndicatorLabelAPI(store: { IndicatorExternalLabelStore() }).register(on: router)
+        let response = await router.route(apiRequest("GET"))
+        XCTAssertEqual(response.status, 200)
+
+        for method in ["GET", "PUT", "DELETE"] {
+            XCTAssertFalse(RemoteLinkServer.allowedRoutes.contains("\(method) \(IndicatorLabelAPI.path)"))
+        }
+    }
+}

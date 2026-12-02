@@ -53,6 +53,7 @@ struct OverlayIndicatorView: View {
     @ObservedObject private var viewModel = DictationViewModel.shared
     @ObservedObject private var recorder = AudioRecorderViewModel.shared
     @ObservedObject private var preview = IndicatorPreviewSession.shared
+    @ObservedObject private var externalLabels = IndicatorExternalLabelStore.shared
     private let countdownModel: CalendarMeetingCountdownModel
 
     init(countdownModel: CalendarMeetingCountdownModel) {
@@ -63,7 +64,12 @@ struct OverlayIndicatorView: View {
     // it reads about twenty published properties. It is built once per update here.
     var body: some View {
         OverlayIndicatorPresentationView(
-            presentation: IndicatorPresentationData.make(dictation: viewModel, recorder: recorder, preview: preview),
+            presentation: IndicatorPresentationData.make(
+                dictation: viewModel,
+                recorder: recorder,
+                preview: preview,
+                externalLabels: externalLabels
+            ),
             countdownModel: countdownModel
         )
     }
@@ -79,7 +85,29 @@ private struct OverlayIndicatorPresentationView: View {
 
     private let contentPadding: CGFloat = 20
     private let sizing: IndicatorSizing = .overlay
-    private var closedWidth: CGFloat { 280 }
+    private let statusSpacing: CGFloat = 12
+    private let regularClosedWidth: CGFloat = 280
+    /// Dot or app icon, timer and waveform with their spacing in the 280-point row.
+    private let recordingContentAllowance: CGFloat = 150
+
+    private var closedWidth: CGFloat {
+        // A label on its own gets a compact pill instead of the empty status row.
+        if let label = presentation.idleExternalLabel {
+            let chipWidth = NotchIndicatorLayout.externalLabelChipWidth(for: label.text, sizing: sizing)
+            let detailWidth = NotchIndicatorLayout.externalLabelDetailWidth(for: label.detail, sizing: sizing)
+            let contentWidth = chipWidth + (detailWidth > 0 ? statusSpacing + detailWidth : 0)
+            return max(120, 2 * contentPadding + contentWidth + NotchIndicatorLayout.widthSafetyBuffer)
+        }
+        // The regular row has room for a short label; a long one widens it.
+        if let labelText = presentation.recordingExternalLabelText {
+            let chipWidth = NotchIndicatorLayout.externalLabelChipWidth(for: labelText, sizing: sizing)
+            return max(
+                regularClosedWidth,
+                2 * contentPadding + recordingContentAllowance + statusSpacing + chipWidth
+            )
+        }
+        return regularClosedWidth
+    }
 
     let presentation: IndicatorPresentationData
 
@@ -276,8 +304,11 @@ private struct OverlayIndicatorPresentationView: View {
 
         switch presentation.state {
         case .idle, .promptSelection, .promptProcessing:
-            return String(localized: "Idle")
+            return presentation.idleExternalLabel?.accessibilityText ?? String(localized: "Idle")
         case .recording:
+            if let labelText = presentation.recordingExternalLabelText {
+                return "\(presentation.recordingStatusLabel), \(labelText)"
+            }
             return presentation.recordingStatusLabel
         case .processing:
             return presentation.modelLoadingLabel ?? String(localized: "Processing transcription")
@@ -385,7 +416,28 @@ private struct OverlayIndicatorPresentationView: View {
 
     @ViewBuilder
     private var statusBar: some View {
-        HStack(spacing: 12) {
+        if let idleExternalLabel = presentation.idleExternalLabel {
+            externalLabelStatus(idleExternalLabel)
+        } else {
+            regularStatusBar
+        }
+    }
+
+    /// The label on its own: the chip, and the detail at the trailing edge.
+    private func externalLabelStatus(_ label: IndicatorExternalLabel) -> some View {
+        HStack(spacing: 0) {
+            IndicatorExternalLabelChip(text: label.text, sizing: sizing)
+            if let detail = label.detail {
+                Spacer(minLength: statusSpacing)
+                IndicatorExternalLabelDetail(text: detail, sizing: sizing)
+            }
+        }
+        .padding(.horizontal, contentPadding)
+    }
+
+    @ViewBuilder
+    private var regularStatusBar: some View {
+        HStack(spacing: statusSpacing) {
             IndicatorLeftStatus(
                 presentation: presentation,
                 sizing: sizing,
@@ -405,6 +457,9 @@ private struct OverlayIndicatorPresentationView: View {
                     )
                     if presentation.isModelLoading {
                         IndicatorPreparingLabel(presentation: presentation, sizing: sizing)
+                    }
+                    if let labelText = presentation.recordingExternalLabelText {
+                        IndicatorExternalLabelChip(text: labelText, sizing: sizing)
                     }
                 }
             }

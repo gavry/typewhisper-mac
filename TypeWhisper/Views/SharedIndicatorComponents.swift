@@ -607,6 +607,52 @@ struct IndicatorRecordingContent: View {
     }
 }
 
+// MARK: - External Label
+
+/// The text of a label another app shows through `PUT /v1/indicator/label`, as
+/// a small capsule in the type of the workflow content. The API limits the text
+/// to a few words, so the chip always shows all of it.
+struct IndicatorExternalLabelChip: View {
+    let text: String
+    let sizing: IndicatorSizing
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: sizing.profileFontSize, weight: .semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, sizing.profilePaddingH)
+            .padding(.vertical, sizing.profilePaddingV)
+            .background(Color.primary.opacity(0.16), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(text)
+    }
+}
+
+/// The detail of an external label, in the type of the recording timer.
+struct IndicatorExternalLabelDetail: View {
+    let text: String
+    let sizing: IndicatorSizing
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: sizing.timerFontSize, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(sizing.timerOpacity))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(text)
+    }
+}
+
+extension IndicatorExternalLabel {
+    /// What VoiceOver reads for the idle indicator.
+    var accessibilityText: String {
+        guard let detail else { return text }
+        return "\(text), \(detail)"
+    }
+}
+
 // MARK: - Expandable Text
 
 struct IndicatorExpandableText: View {

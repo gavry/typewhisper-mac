@@ -22,6 +22,7 @@ struct MinimalIndicatorView: View {
     @ObservedObject private var viewModel = DictationViewModel.shared
     @ObservedObject private var recorder = AudioRecorderViewModel.shared
     @ObservedObject private var preview = IndicatorPreviewSession.shared
+    @ObservedObject private var externalLabels = IndicatorExternalLabelStore.shared
     private let countdownModel: CalendarMeetingCountdownModel
 
     init(countdownModel: CalendarMeetingCountdownModel) {
@@ -32,7 +33,12 @@ struct MinimalIndicatorView: View {
     // it reads about twenty published properties. It is built once per update here.
     var body: some View {
         MinimalIndicatorPresentationView(
-            presentation: IndicatorPresentationData.make(dictation: viewModel, recorder: recorder, preview: preview),
+            presentation: IndicatorPresentationData.make(
+                dictation: viewModel,
+                recorder: recorder,
+                preview: preview,
+                externalLabels: externalLabels
+            ),
             countdownModel: countdownModel
         )
     }
@@ -53,6 +59,8 @@ private struct MinimalIndicatorPresentationView: View {
     private let modelLoadingLabelWidth: CGFloat = 150
     private let insertingWidth: CGFloat = 44
     private let messageWidth = IndicatorFeedbackPanelLayout.minimalFeedbackWidth
+    private let externalLabelSpacing: CGFloat = 8
+    private let horizontalPadding: CGFloat = 12
 
     let presentation: IndicatorPresentationData
 
@@ -71,9 +79,24 @@ private struct MinimalIndicatorPresentationView: View {
         }
         if presentation.isModelLoading {
             // The recording content stays visible next to the label.
-            return max(statusLabelWidth, recordingContentWidth + modelLoadingLabelWidth)
+            return max(statusLabelWidth, recordingContentWidth + modelLoadingLabelWidth) + externalLabelChipAllowance
         }
-        return recordingContentWidth
+        return recordingContentWidth + externalLabelChipAllowance
+    }
+
+    /// Room for the external label's chip after the recording content.
+    private var externalLabelChipAllowance: CGFloat {
+        guard let labelText = presentation.recordingExternalLabelText else { return 0 }
+        return externalLabelSpacing + NotchIndicatorLayout.externalLabelChipWidth(for: labelText, sizing: sizing)
+    }
+
+    /// A label on its own: chip and detail with the regular padding.
+    private var idleExternalLabelWidth: CGFloat? {
+        guard let label = presentation.idleExternalLabel else { return nil }
+        let chipWidth = NotchIndicatorLayout.externalLabelChipWidth(for: label.text, sizing: sizing)
+        let detailWidth = NotchIndicatorLayout.externalLabelDetailWidth(for: label.detail, sizing: sizing)
+        let contentWidth = chipWidth + (detailWidth > 0 ? externalLabelSpacing + detailWidth : 0)
+        return max(idleWidth, 2 * horizontalPadding + contentWidth + NotchIndicatorLayout.widthSafetyBuffer)
     }
 
     private var recordingContentWidth: CGFloat {
@@ -161,7 +184,7 @@ private struct MinimalIndicatorPresentationView: View {
         case .inserting:
             return insertingWidth
         case .idle, .promptSelection, .promptProcessing:
-            return idleWidth
+            return idleExternalLabelWidth ?? idleWidth
         case .error:
             return messageWidth
         }
@@ -217,8 +240,11 @@ private struct MinimalIndicatorPresentationView: View {
 
         switch presentation.state {
         case .idle, .promptSelection, .promptProcessing:
-            return String(localized: "Idle")
+            return presentation.idleExternalLabel?.accessibilityText ?? String(localized: "Idle")
         case .recording:
+            if let labelText = presentation.recordingExternalLabelText {
+                return "\(presentation.recordingStatusLabel), \(labelText)"
+            }
             return presentation.recordingStatusLabel
         case .processing:
             return presentation.modelLoadingLabel ?? String(localized: "Processing transcription")
@@ -291,7 +317,7 @@ private struct MinimalIndicatorPresentationView: View {
                     compactStatus
                 }
             }
-            .padding(.horizontal, showsExpandedMessage ? 14 : 12)
+            .padding(.horizontal, showsExpandedMessage ? 14 : horizontalPadding)
             .padding(.vertical, showsExpandedMessage ? 9 : 10)
         }
     }
@@ -300,27 +326,13 @@ private struct MinimalIndicatorPresentationView: View {
     private var compactStatus: some View {
         switch presentation.state {
         case .recording:
-            HStack(spacing: presentation.isPreparingMicrophone
-                || presentation.isModelLoading
-                || viewModel.notchIndicatorRightContent != .none ? 8 : 0) {
-                IndicatorLeftStatus(
-                    presentation: presentation,
-                    sizing: sizing,
-                    dotPulse: dotPulse,
-                    hasActionFeedback: false
-                )
-
-                if presentation.isPreparingMicrophone || presentation.isModelLoading {
-                    IndicatorPreparingLabel(presentation: presentation, sizing: sizing)
+            if let labelText = presentation.recordingExternalLabelText {
+                HStack(spacing: externalLabelSpacing) {
+                    recordingStatus
+                    IndicatorExternalLabelChip(text: labelText, sizing: sizing)
                 }
-                if !presentation.isPreparingMicrophone && viewModel.notchIndicatorRightContent != .none {
-                    IndicatorRecordingContent(
-                        presentation: presentation,
-                        content: viewModel.notchIndicatorRightContent,
-                        sizing: sizing,
-                        dotPulse: dotPulse
-                    )
-                }
+            } else {
+                recordingStatus
             }
         case .processing:
             HStack(spacing: 8) {
@@ -346,10 +358,44 @@ private struct MinimalIndicatorPresentationView: View {
                 hasActionFeedback: false
             )
         case .idle, .promptSelection, .promptProcessing:
-            Color.clear
-                .frame(width: 1, height: 1)
+            if let label = presentation.idleExternalLabel {
+                HStack(spacing: externalLabelSpacing) {
+                    IndicatorExternalLabelChip(text: label.text, sizing: sizing)
+                    if let detail = label.detail {
+                        IndicatorExternalLabelDetail(text: detail, sizing: sizing)
+                    }
+                }
+            } else {
+                Color.clear
+                    .frame(width: 1, height: 1)
+            }
         case .error:
             EmptyView()
+        }
+    }
+
+    private var recordingStatus: some View {
+        HStack(spacing: presentation.isPreparingMicrophone
+            || presentation.isModelLoading
+            || viewModel.notchIndicatorRightContent != .none ? 8 : 0) {
+            IndicatorLeftStatus(
+                presentation: presentation,
+                sizing: sizing,
+                dotPulse: dotPulse,
+                hasActionFeedback: false
+            )
+
+            if presentation.isPreparingMicrophone || presentation.isModelLoading {
+                IndicatorPreparingLabel(presentation: presentation, sizing: sizing)
+            }
+            if !presentation.isPreparingMicrophone && viewModel.notchIndicatorRightContent != .none {
+                IndicatorRecordingContent(
+                    presentation: presentation,
+                    content: viewModel.notchIndicatorRightContent,
+                    sizing: sizing,
+                    dotPulse: dotPulse
+                )
+            }
         }
     }
 

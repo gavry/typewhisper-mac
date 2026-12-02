@@ -87,6 +87,7 @@ final class APIHandlers: @unchecked Sendable {
         router.register("POST", "/v1/settings/import", handler: handleImportSettings)
         router.register("GET", "/v1/settings/audio", handler: handleGetAudioSettings)
         router.register("PATCH", "/v1/settings/audio", handler: handlePatchAudioSettings)
+        IndicatorLabelAPI().register(on: router)
     }
 
     // MARK: - /v1/settings
@@ -2097,6 +2098,122 @@ final class APIHandlers: @unchecked Sendable {
         if lower.contains("ogg") { return "ogg" }
         if lower.contains("aac") { return "aac" }
         return "wav"
+    }
+}
+
+// MARK: - /v1/indicator/label
+
+/// Lets a local app show a short label in the dictation indicator, in the
+/// indicator's own style: on its own while nothing records, and as a chip next
+/// to the timer and waveform during a recording.
+///
+/// - `PUT /v1/indicator/label` `{"text": "Talk", "detail": "your turn", "ttl": 30, "client_id": "my-app"}`
+///   shows or renews the label for `ttl` seconds (default 30, 1 to 3600).
+///   Send it again before it expires to keep it up.
+/// - `DELETE /v1/indicator/label[?client_id=my-app]` removes it. With a
+///   `client_id`, a label another app set stays.
+/// - `GET /v1/indicator/label` returns the label that is up.
+///
+/// Remote Link does not allow these routes, so only apps on this Mac reach them.
+struct IndicatorLabelAPI: Sendable {
+    static let path = "/v1/indicator/label"
+
+    var store: @MainActor @Sendable () -> IndicatorExternalLabelStore = { IndicatorExternalLabelStore.shared }
+
+    func register(on router: APIRouter) {
+        router.register("GET", Self.path) { _ in await handleGet() }
+        router.register("PUT", Self.path) { request in await handlePut(request) }
+        router.register("DELETE", Self.path) { request in await handleDelete(request) }
+    }
+
+    private struct PutBody: Decodable {
+        let text: String?
+        let detail: String?
+        let ttl: Double?
+        let clientID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case text
+            case detail
+            case ttl
+            case clientID = "client_id"
+        }
+    }
+
+    struct LabelResponse: Encodable {
+        let status: String
+        let visible: Bool
+        let text: String?
+        let detail: String?
+        let client_id: String?
+        let expires_in: Double?
+    }
+
+    func handleGet() async -> HTTPResponse {
+        let store = self.store
+        return await MainActor.run {
+            HTTPResponse.json(Self.response(status: "ok", store: store()))
+        }
+    }
+
+    func handlePut(_ request: HTTPRequest) async -> HTTPResponse {
+        guard let body = try? JSONDecoder().decode(PutBody.self, from: request.body) else {
+            return .error(status: 400, message: "Invalid JSON body")
+        }
+        let parsed = IndicatorExternalLabel.request(
+            text: body.text,
+            detail: body.detail,
+            clientID: body.clientID,
+            lifetime: body.ttl
+        )
+        let labelRequest: IndicatorExternalLabel.Request
+        switch parsed {
+        case .success(let value):
+            labelRequest = value
+        case .failure(let error):
+            return .error(status: 400, message: error.message)
+        }
+
+        let store = self.store
+        return await MainActor.run {
+            let store = store()
+            store.show(labelRequest)
+            return .json(Self.response(status: "shown", store: store))
+        }
+    }
+
+    func handleDelete(_ request: HTTPRequest) async -> HTTPResponse {
+        let clientID = request.queryParams["client_id"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        let store = self.store
+        return await MainActor.run {
+            let store = store()
+            switch store.clear(clientID: clientID) {
+            case .cleared:
+                return .json(Self.response(status: "cleared", store: store))
+            case .notShown:
+                return .json(Self.response(status: "not_shown", store: store))
+            case .ownedByAnotherClient:
+                return .error(
+                    status: 409,
+                    message: "The label belongs to another client",
+                    code: "label_owned_by_another_client"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    private static func response(status: String, store: IndicatorExternalLabelStore) -> LabelResponse {
+        LabelResponse(
+            status: status,
+            visible: store.label != nil,
+            text: store.label?.text,
+            detail: store.label?.detail,
+            client_id: store.label == nil ? nil : store.clientID,
+            expires_in: store.remainingLifetime.map { ($0 * 10).rounded() / 10 }
+        )
     }
 }
 

@@ -139,3 +139,77 @@ final class NotchIndicatorLayoutTests: XCTestCase {
         XCTAssertEqual(NotchIndicatorContent.timer.shown(isRecorder: true), NotchIndicatorContent.timer)
     }
 }
+
+// MARK: - External label (PUT /v1/indicator/label)
+
+final class NotchIndicatorExternalLabelLayoutTests: XCTestCase {
+    func testIdleLabelKeepsTheRegularCapWithoutNotch() {
+        let label = IndicatorExternalLabel(text: "Talk", detail: "your turn")
+        XCTAssertEqual(
+            NotchIndicatorLayout.externalLabelClosedWidth(hasNotch: false, notchWidth: 0, label: label),
+            NotchIndicatorLayout.fallbackClosedWidth
+        )
+    }
+
+    func testIdleLabelGivesEachSideRoomBesideTheNotch() {
+        let label = IndicatorExternalLabel(text: "Waiting for reply", detail: "assistant is speaking")
+        let width = NotchIndicatorLayout.externalLabelClosedWidth(hasNotch: true, notchWidth: 185, label: label)
+        let side = (width - 185) / 2
+        XCTAssertGreaterThanOrEqual(
+            side,
+            NotchIndicatorLayout.leadingInset + NotchIndicatorLayout.externalLabelChipWidth(for: label.text)
+        )
+        XCTAssertGreaterThanOrEqual(
+            side,
+            NotchIndicatorLayout.trailingInset + NotchIndicatorLayout.externalLabelDetailWidth(for: label.detail)
+        )
+    }
+
+    func testRecordingWidthWithoutLabelIsUnchanged() {
+        let regular = NotchIndicatorLayout.recordingClosedWidth(
+            hasNotch: true,
+            notchWidth: 185,
+            leftContent: .timer,
+            rightContent: .waveform,
+            recordingDuration: 42,
+            activeRuleName: nil
+        )
+        let withoutLabel = NotchIndicatorLayout.recordingClosedWidth(
+            hasNotch: true,
+            notchWidth: 185,
+            leftContent: .timer,
+            rightContent: .waveform,
+            recordingDuration: 42,
+            activeRuleName: nil,
+            externalLabelText: nil
+        )
+        XCTAssertEqual(withoutLabel, regular)
+    }
+
+    func testRecordingWidthKeepsTimerAndWaveformAndAddsTheChip() {
+        for (hasNotch, notchWidth) in [(true, CGFloat(185)), (false, CGFloat(0))] {
+            let width = NotchIndicatorLayout.recordingClosedWidth(
+                hasNotch: hasNotch,
+                notchWidth: notchWidth,
+                leftContent: .timer,
+                rightContent: .waveform,
+                recordingDuration: 42,
+                activeRuleName: nil,
+                externalLabelText: "Talk"
+            )
+            let side = (width - notchWidth) / 2
+            let leftRequired = NotchIndicatorLayout.leadingInset
+                + IndicatorSizing.notch.iconSize
+                + NotchIndicatorLayout.leftContentSpacing
+                + NotchIndicatorLayout.timerWidth(for: 42)
+                + NotchIndicatorLayout.leftContentSpacing
+                + NotchIndicatorLayout.externalLabelChipWidth(for: "Talk")
+            XCTAssertGreaterThanOrEqual(side, leftRequired, "hasNotch: \(hasNotch)")
+            XCTAssertGreaterThanOrEqual(
+                side,
+                NotchIndicatorLayout.trailingInset + NotchIndicatorLayout.compactWaveformWidth,
+                "hasNotch: \(hasNotch)"
+            )
+        }
+    }
+}

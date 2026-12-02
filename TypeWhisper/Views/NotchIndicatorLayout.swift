@@ -411,6 +411,104 @@ enum NotchIndicatorLayout {
         return min(profileChipMaxWidth, paddedWidth)
     }
 
+    // MARK: External label (PUT /v1/indicator/label)
+
+    /// Width of the external label's chip: text and padding. The API keeps the
+    /// text short, so the chip is never cut.
+    static func externalLabelChipWidth(for text: String, sizing: IndicatorSizing = .notch) -> CGFloat {
+        let textWidth = measureTextWidth(
+            text,
+            font: NSFont.systemFont(ofSize: sizing.profileFontSize, weight: .semibold)
+        )
+        return textWidth + (2 * sizing.profilePaddingH)
+    }
+
+    static func externalLabelDetailWidth(for detail: String?, sizing: IndicatorSizing = .notch) -> CGFloat {
+        guard let detail, !detail.isEmpty else { return 0 }
+        let textWidth = measureTextWidth(
+            detail,
+            font: NSFont.systemFont(ofSize: sizing.timerFontSize, weight: .medium)
+        )
+        return textWidth
+    }
+
+    /// The two sides of the cap each get half of the width beside the notch,
+    /// so the wider side decides how wide the cap has to be.
+    private static func balancedWidth(
+        hasNotch: Bool,
+        notchWidth: CGFloat,
+        leftRequiredWidth: CGFloat,
+        rightRequiredWidth: CGFloat
+    ) -> CGFloat {
+        (hasNotch ? notchWidth : 0) + (2 * max(leftRequiredWidth, rightRequiredWidth)) + widthSafetyBuffer
+    }
+
+    /// Width of the idle cap that shows an external label: the chip in the
+    /// left side, the detail in the right side. Without a notch this stays at
+    /// the regular 200-point cap for short labels.
+    static func externalLabelClosedWidth(
+        hasNotch: Bool,
+        notchWidth: CGFloat,
+        label: IndicatorExternalLabel
+    ) -> CGFloat {
+        let baseWidth = closedWidth(hasNotch: hasNotch, notchWidth: notchWidth)
+        let detailWidth = externalLabelDetailWidth(for: label.detail)
+        let candidateWidth = balancedWidth(
+            hasNotch: hasNotch,
+            notchWidth: notchWidth,
+            leftRequiredWidth: leadingInset + externalLabelChipWidth(for: label.text),
+            rightRequiredWidth: detailWidth > 0 ? trailingInset + detailWidth : 0
+        )
+        return max(baseWidth, candidateWidth)
+    }
+
+    /// Recording cap width with the external label's chip after the left side's
+    /// content. Without a label this is `recordingClosedWidth`.
+    static func recordingClosedWidth(
+        hasNotch: Bool,
+        notchWidth: CGFloat,
+        leftContent: NotchIndicatorContent,
+        rightContent: NotchIndicatorContent,
+        recordingDuration: TimeInterval,
+        activeRuleName: String?,
+        modelTitle: String = IndicatorModelMenu.contentTitle(modelName: nil),
+        externalLabelText: String?
+    ) -> CGFloat {
+        let width = recordingClosedWidth(
+            hasNotch: hasNotch,
+            notchWidth: notchWidth,
+            leftContent: leftContent,
+            rightContent: rightContent,
+            recordingDuration: recordingDuration,
+            activeRuleName: activeRuleName,
+            modelTitle: modelTitle
+        )
+        guard let externalLabelText, !externalLabelText.isEmpty else { return width }
+
+        let leftContentWidth = recordingContentWidth(
+            leftContent,
+            recordingDuration: recordingDuration,
+            activeRuleName: activeRuleName,
+            modelTitle: modelTitle
+        )
+        let leftRequiredWidth = leadingInset + IndicatorSizing.notch.iconSize
+            + (leftContentWidth > 0 ? leftContentSpacing + leftContentWidth : 0)
+            + leftContentSpacing + externalLabelChipWidth(for: externalLabelText)
+        let rightContentWidth = recordingContentWidth(
+            rightContent,
+            recordingDuration: recordingDuration,
+            activeRuleName: activeRuleName,
+            modelTitle: modelTitle
+        )
+        let candidateWidth = balancedWidth(
+            hasNotch: hasNotch,
+            notchWidth: notchWidth,
+            leftRequiredWidth: leftRequiredWidth,
+            rightRequiredWidth: trailingInset + rightContentWidth
+        )
+        return max(width, candidateWidth)
+    }
+
     static func containerWidth(closedWidth: CGFloat, mode: NotchExpansionMode) -> CGFloat {
         switch mode {
         case .closed:

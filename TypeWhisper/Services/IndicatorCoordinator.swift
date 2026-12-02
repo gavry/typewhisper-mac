@@ -151,6 +151,9 @@ struct IndicatorPresentationState: Equatable {
     /// An error banner is up. It is shown even when the indicator is set to Never,
     /// since otherwise a failed dictation leaves nothing but an error sound.
     var isErrorFeedback: Bool = false
+    /// Nothing records, but another app shows a label through the local API
+    /// (`PUT /v1/indicator/label`), so the idle indicator stays up for it.
+    var showsExternalLabel: Bool = false
 
     var isActiveDuringActivity: Bool {
         switch state {
@@ -181,7 +184,8 @@ struct IndicatorPresentationState: Equatable {
         dictationState: DictationViewModel.State,
         recorderState: AudioRecorderViewModel.RecorderState,
         previewActive: Bool = false,
-        isErrorFeedback: Bool = false
+        isErrorFeedback: Bool = false,
+        hasExternalLabel: Bool = false
     ) -> IndicatorPresentationState {
         switch dictationState {
         case .recording, .processing, .inserting, .error:
@@ -197,7 +201,11 @@ struct IndicatorPresentationState: Equatable {
             if previewActive, recorderState == .idle {
                 return IndicatorPresentationState(source: .preview, state: .recording)
             }
-            return IndicatorPresentationState(source: .dictation, state: dictationState)
+            return IndicatorPresentationState(
+                source: .dictation,
+                state: dictationState,
+                showsExternalLabel: hasExternalLabel
+            )
         }
     }
 
@@ -213,7 +221,8 @@ struct IndicatorPresentationState: Equatable {
         case .always:
             return true
         case .duringActivity:
-            return presentation.isActiveDuringActivity
+            // An app that asks for a label wants it seen between dictations too.
+            return presentation.isActiveDuringActivity || presentation.showsExternalLabel
         case .never:
             return presentation.isErrorFeedback
         }
@@ -242,6 +251,8 @@ struct IndicatorPresentationData {
     let actionFeedbackRemainingFraction: Double?
     let actionFeedbackIsPaused: Bool
     let externalStreamingDisplayCount: Int
+    /// Label another app shows through `PUT /v1/indicator/label`.
+    var externalLabel: IndicatorExternalLabel? = nil
 
     var isRecorder: Bool {
         source == .recorder
@@ -254,6 +265,23 @@ struct IndicatorPresentationData {
     /// A dictation recording offers the menu that picks the model for the next dictation.
     var offersModelMenu: Bool {
         source == .dictation && state == .recording
+    }
+
+    /// The external label as the idle indicator shows it: on its own, with its detail.
+    var idleExternalLabel: IndicatorExternalLabel? {
+        switch state {
+        case .idle, .promptSelection, .promptProcessing:
+            return externalLabel
+        case .recording, .processing, .inserting, .error:
+            return nil
+        }
+    }
+
+    /// The external label's text as a chip next to the recording content. It
+    /// waits until the microphone is ready, so it never crowds that status.
+    var recordingExternalLabelText: String? {
+        guard state == .recording, !isPreparingMicrophone else { return nil }
+        return externalLabel?.text
     }
 
     var recordingStatusLabel: String {
@@ -276,13 +304,15 @@ struct IndicatorPresentationData {
     static func make(
         dictation: DictationViewModel,
         recorder: AudioRecorderViewModel,
-        preview: IndicatorPreviewSession = .shared
+        preview: IndicatorPreviewSession = .shared,
+        externalLabels: IndicatorExternalLabelStore = .shared
     ) -> IndicatorPresentationData {
         let presentation = IndicatorPresentationState.resolve(
             dictationState: dictation.state,
             recorderState: recorder.indicatorState,
             previewActive: preview.isActive
         )
+        let externalLabel = externalLabels.label
 
         switch presentation.source {
         case .preview:
@@ -334,7 +364,8 @@ struct IndicatorPresentationData {
                     ? dictation.actionFeedbackRemainingFraction
                     : nil,
                 actionFeedbackIsPaused: dictation.actionFeedbackIsPaused,
-                externalStreamingDisplayCount: dictation.externalStreamingDisplayCount
+                externalStreamingDisplayCount: dictation.externalStreamingDisplayCount,
+                externalLabel: externalLabel
             )
         case .recorder:
             return IndicatorPresentationData(
@@ -355,7 +386,8 @@ struct IndicatorPresentationData {
                 actionFeedbackActionTitle: nil,
                 actionFeedbackRemainingFraction: nil,
                 actionFeedbackIsPaused: false,
-                externalStreamingDisplayCount: dictation.externalStreamingDisplayCount
+                externalStreamingDisplayCount: dictation.externalStreamingDisplayCount,
+                externalLabel: externalLabel
             )
         }
     }
@@ -370,6 +402,190 @@ final class IndicatorLevelMeter: ObservableObject {
     func update(_ level: Float) {
         guard self.level != level else { return }
         self.level = level
+    }
+}
+
+// MARK: - External label
+
+/// A short label that another app on this Mac shows in the indicator through
+/// the local API (`PUT /v1/indicator/label`), for example a voice assistant
+/// that says whose turn it is. The idle indicator shows the text as a chip with
+/// the detail next to it; a recording shows the text as one more chip beside
+/// the configured content.
+struct IndicatorExternalLabel: Equatable, Sendable {
+    static let maxTextLength = 24
+    static let maxDetailLength = 40
+    static let maxClientIDLength = 128
+    /// Seconds a label stays up unless the app sends it again.
+    static let defaultLifetime: TimeInterval = 30
+    static let lifetimeRange: ClosedRange<TimeInterval> = 1...3600
+
+    let text: String
+    let detail: String?
+
+    /// A request to show a label, checked and normalized.
+    struct Request: Equatable, Sendable {
+        let label: IndicatorExternalLabel
+        let clientID: String?
+        let lifetime: TimeInterval
+    }
+
+    enum RequestError: Error, Equatable {
+        case missingText
+        case textTooLong
+        case detailTooLong
+        case invalidClientID
+        case invalidLifetime
+
+        var message: String {
+            switch self {
+            case .missingText:
+                return "Missing 'text'"
+            case .textTooLong:
+                return "'text' is longer than \(IndicatorExternalLabel.maxTextLength) characters"
+            case .detailTooLong:
+                return "'detail' is longer than \(IndicatorExternalLabel.maxDetailLength) characters"
+            case .invalidClientID:
+                return "'client_id' must be 1 to \(IndicatorExternalLabel.maxClientIDLength) characters"
+            case .invalidLifetime:
+                let range = IndicatorExternalLabel.lifetimeRange
+                return "'ttl' must be between \(Int(range.lowerBound)) and \(Int(range.upperBound)) seconds"
+            }
+        }
+    }
+
+    static func request(
+        text: String?,
+        detail: String?,
+        clientID: String?,
+        lifetime: TimeInterval?
+    ) -> Result<Request, RequestError> {
+        guard let text = singleLine(text) else { return .failure(.missingText) }
+        guard text.count <= maxTextLength else { return .failure(.textTooLong) }
+        let detail = singleLine(detail)
+        if let detail, detail.count > maxDetailLength { return .failure(.detailTooLong) }
+
+        var normalizedClientID: String?
+        if let clientID {
+            let trimmed = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= maxClientIDLength else {
+                return .failure(.invalidClientID)
+            }
+            normalizedClientID = trimmed
+        }
+
+        let lifetime = lifetime ?? defaultLifetime
+        guard lifetime.isFinite, lifetimeRange.contains(lifetime) else {
+            return .failure(.invalidLifetime)
+        }
+
+        return .success(Request(
+            label: IndicatorExternalLabel(text: text, detail: detail),
+            clientID: normalizedClientID,
+            lifetime: lifetime
+        ))
+    }
+
+    /// Folds line breaks, tabs and other control characters into single spaces,
+    /// so a label always fits on one line. Returns `nil` for blank text.
+    static func singleLine(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let separators = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        let words = value.components(separatedBy: separators).filter { !$0.isEmpty }
+        return words.isEmpty ? nil : words.joined(separator: " ")
+    }
+}
+
+/// Holds the external label in memory. Every label expires unless its app
+/// sends it again in time, so a client that quits or crashes cannot leave a
+/// stale label behind; quitting TypeWhisper drops it as well.
+@MainActor
+final class IndicatorExternalLabelStore: ObservableObject {
+    typealias Schedule = @MainActor (
+        _ delay: TimeInterval,
+        _ action: @escaping @MainActor @Sendable () -> Void
+    ) -> AnyCancellable
+
+    static let shared = IndicatorExternalLabelStore()
+
+    /// What the indicator shows. A renewal that only extends the lifetime
+    /// publishes nothing, so heartbeats do not redraw the indicator.
+    @Published private(set) var label: IndicatorExternalLabel?
+    /// App that set the label, if it named itself.
+    private(set) var clientID: String?
+    private(set) var expiresAt: Date?
+
+    enum ClearResult: Equatable {
+        case cleared
+        case notShown
+        /// Another app set the label; it stays.
+        case ownedByAnotherClient
+    }
+
+    private let now: @MainActor () -> Date
+    private let schedule: Schedule
+    private var expiration: AnyCancellable?
+    private var generation = 0
+
+    init(now: (@MainActor () -> Date)? = nil, schedule: Schedule? = nil) {
+        self.now = now ?? { Date() }
+        self.schedule = schedule ?? { delay, action in
+            let task = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                action()
+            }
+            return AnyCancellable { task.cancel() }
+        }
+    }
+
+    /// Shows the label, or renews it, for `request.lifetime` seconds from now.
+    /// The last app to send a label wins.
+    func show(_ request: IndicatorExternalLabel.Request) {
+        expiration?.cancel()
+        generation += 1
+        let generation = generation
+        clientID = request.clientID
+        expiresAt = now().addingTimeInterval(request.lifetime)
+        expiration = schedule(request.lifetime) { [weak self] in
+            self?.expire(generation: generation)
+        }
+        if label != request.label {
+            label = request.label
+        }
+    }
+
+    /// Removes the label. With a `clientID`, only that app's label is removed.
+    @discardableResult
+    func clear(clientID: String? = nil) -> ClearResult {
+        guard label != nil else { return .notShown }
+        if let clientID, let owner = self.clientID, owner != clientID {
+            return .ownedByAnotherClient
+        }
+        reset()
+        return .cleared
+    }
+
+    /// Seconds until the label expires, or `nil` when none is shown.
+    var remainingLifetime: TimeInterval? {
+        guard label != nil, let expiresAt else { return nil }
+        return max(0, expiresAt.timeIntervalSince(now()))
+    }
+
+    private func expire(generation: Int) {
+        guard generation == self.generation else { return }
+        reset()
+    }
+
+    private func reset() {
+        expiration?.cancel()
+        expiration = nil
+        generation += 1
+        clientID = nil
+        expiresAt = nil
+        if label != nil {
+            label = nil
+        }
     }
 }
 
